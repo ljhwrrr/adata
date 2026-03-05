@@ -10,6 +10,7 @@
 
 import threading
 import time
+from urllib.parse import urlparse
 
 import requests
 
@@ -45,6 +46,60 @@ class SunRequests(object):
     def __init__(self, sun_proxy: SunProxy = None) -> None:
         super().__init__()
         self.sun_proxy = sun_proxy
+        self._rate_limit_config = {}  # 存储每个域名的频率限制
+        self._request_count = {}  # 存储每个域名每分钟的请求次数
+        self._default_limit = 30
+        self._lock = threading.Lock()
+
+    def set_rate_limit(self, domain, limit):
+        """
+        设置域名的请求频率限制
+        :param domain: 域名
+        :param limit: 每分钟请求次数
+        """
+        with self._lock:
+            self._rate_limit_config[domain] = limit
+
+    def _get_rate_limit(self, domain):
+        """
+        获取域名的请求频率限制
+        :param domain: 域名
+        :return: 每分钟请求次数
+        """
+        return self._rate_limit_config.get(domain, self._default_limit)
+
+    def _check_rate_limit(self, url):
+        """
+        检查请求频率限制
+        :param url: 请求URL
+        """
+        parsed_url = urlparse(url)
+        domain = parsed_url.netloc
+        current_time = time.time()
+        current_minute = int(current_time // 60)
+        
+        with self._lock:
+            # 初始化域名的请求记录
+            if domain not in self._request_count:
+                self._request_count[domain] = {}
+            
+            # 清理过期的请求记录
+            if current_minute not in self._request_count[domain]:
+                self._request_count[domain] = {current_minute: 0}
+            
+            # 检查请求次数
+            limit = self._get_rate_limit(domain)
+            if self._request_count[domain][current_minute] >= limit:
+                # 等待到下一分钟
+                next_minute = (current_minute + 1) * 60
+                wait_time = next_minute - current_time
+                time.sleep(wait_time)
+                # 重置计数器
+                current_minute = int(time.time() // 60)
+                self._request_count[domain] = {current_minute: 0}
+            
+            # 增加请求次数
+            self._request_count[domain][current_minute] += 1
 
     def request(self, method='get', url=None, times=3, retry_wait_time=1588, proxies=None, wait_time=None, **kwargs):
         """
@@ -58,9 +113,11 @@ class SunRequests(object):
         :param kwargs: 其它 requests 参数，用法相同
         :return: res
         """
-        # 1. 获取设置代理
+        # 1. 检查频率限制
+        self._check_rate_limit(url)
+        # 2. 获取设置代理
         proxies = self.__get_proxies(proxies)
-        # 2. 请求数据结果
+        # 3. 请求数据结果
         res = None
         for i in range(times):
             if wait_time:
@@ -83,6 +140,8 @@ class SunRequests(object):
         ip = SunProxy.get('ip')
         proxy_url = SunProxy.get('proxy_url')
         if not ip and is_proxy and proxy_url:
+            # 对代理请求也进行频率限制
+            self._check_rate_limit(proxy_url)
             ip = requests.get(url=proxy_url).text.replace('\r\n', '') \
                 .replace('\r', '').replace('\n', '').replace('\t', '')
         if is_proxy and ip:
